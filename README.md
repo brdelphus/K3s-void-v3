@@ -188,6 +188,9 @@ k3s-void-v3/
 │   ├── suc-manifest.yaml     # system-upgrade-controller manifest
 │   ├── plans-void.yaml       # Example server/agent upgrade plans
 │   └── README.md             # Upgrade workflow docs
+├── node-maintenance/
+│   ├── node-disk-cleanup.yaml # Weekly node disk cleanup CronJobs (Void)
+│   └── README.md             # Cleanup details
 └── README.md                 # This file
 ```
 

@@ -1,0 +1,334 @@
+# Node disk maintenance for k3s-v3 (Void Linux aarch64 nodes).
+# Void-adapted port of the k3sarm node-maintenance/node-disk-cleanup CronJob:
+# xbps instead of apt, vkpurge instead of apt autoremove old kernels,
+# rsyslog files instead of journald.
+# Runs weekly; each node cleans itself only when its root fs is >= THRESHOLD%.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: node-maintenance
+  labels:
+    pod-security.kubernetes.io/enforce: privileged
+    pod-security.kubernetes.io/audit: privileged
+    pod-security.kubernetes.io/warn: privileged
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: node-cleanup
+  namespace: node-maintenance
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: cleanup-script
+  namespace: node-maintenance
+data:
+  cleanup.sh: |
+    #!/bin/bash
+    set -euo pipefail
+
+    HOSTNAME=$(cat /host/etc/hostname 2>/dev/null || echo unknown)
+    THRESHOLD="${THRESHOLD:-70}"
+
+    disk_pct() {
+      df /host --output=pcent | tail -1 | tr -d ' %'
+    }
+
+    log() { echo "[$(date -u +%FT%TZ)] [$HOSTNAME] $*"; }
+    onhost() { nsenter -t 1 -m -u -i -n -p -- "$@"; }
+
+    # Guard: on these nodes a hostPath / mount at /host can silently resolve to
+    # the container's own rootfs (see upgrade/README.md). Only clean if /host
+    # really is the Void host root.
+    if ! grep -qi void /host/etc/os-release 2>/dev/null; then
+      log "ABORT: /host does not look like a Void host root — refusing to clean"
+      exit 1
+    fi
+
+    BEFORE=$(disk_pct)
+    log "Disk usage: ${BEFORE}%"
+
+    if [ "$BEFORE" -lt "$THRESHOLD" ]; then
+      log "Below ${THRESHOLD}% threshold — no action needed"
+      exit 0
+    fi
+
+    log "Above ${THRESHOLD}% — starting cleanup"
+
+    # 1. Prune unused container images (k3s -> crictl)
+    log "Pruning unused container images..."
+    PRUNED=$(onhost /usr/local/bin/k3s crictl rmi --prune 2>&1 | tail -3 || true)
+    log "Image prune: ${PRUNED:-nothing removed}"
+
+    # 2. Void packaging: clean the xbps cache and drop orphan packages
+    log "Cleaning xbps cache..."
+    onhost /usr/bin/xbps-remove -O 2>&1 | tail -1 || true
+    log "Removing orphan packages..."
+    ORPHS=$(onhost /usr/bin/xbps-remove -y -o 2>&1 | tail -3 || true)
+    log "xbps orphans: ${ORPHS:-none}"
+
+    # 3. Old kernels (Void equivalent of apt autoremove old kernels)
+    log "Checking old kernels..."
+    OLDK=$(onhost /usr/bin/vkpurge list 2>&1 || true)
+    log "Old kernels: ${OLDK:-none}"
+    if [ -n "${OLDK}" ]; then
+      onhost /usr/bin/vkpurge rm all 2>&1 | tail -3 || true
+      log "Old kernels purged"
+    fi
+
+    # 4. Rotated log archives (Void uses rsyslog + logrotate, no journald)
+    log "Removing rotated log archives..."
+    find /host/var/log -type f \( -name "*.gz" -o -name "*.1" -o -name "*.2" -o -name "*.old" \) -delete 2>/dev/null || true
+    log "Rotated logs removed"
+
+    # 5. Clean stale /tmp files older than 7 days
+    log "Cleaning stale /tmp files..."
+    find /host/tmp -type f -mtime +7 -delete 2>/dev/null || true
+    log "Stale /tmp files removed"
+
+    # 6. Remove old k3s data directories (keep current and previous only)
+    DATA_DIR=/host/var/lib/rancher/k3s/data
+    if [ -d "$DATA_DIR" ]; then
+      CURRENT=$(basename "$(readlink ${DATA_DIR}/current 2>/dev/null || echo '')" 2>/dev/null || true)
+      PREVIOUS=$(basename "$(readlink ${DATA_DIR}/previous 2>/dev/null || echo '')" 2>/dev/null || true)
+      for dir in ${DATA_DIR}/*/; do
+        name=$(basename "$dir")
+        if [ "$name" = "cni" ] || [ "$name" = "$CURRENT" ] || [ "$name" = "$PREVIOUS" ]; then
+          continue
+        fi
+        log "Removing old k3s binary dir: $name"
+        rm -rf "$dir"
+      done
+    fi
+
+    AFTER=$(disk_pct)
+    log "Disk after cleanup: ${AFTER}% (freed $(( BEFORE - AFTER ))%)"
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: node-disk-cleanup-rmaster-01
+  namespace: node-maintenance
+spec:
+  schedule: "0 3 * * 0"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 2
+  failedJobsHistoryLimit: 2
+  jobTemplate:
+    spec:
+      backoffLimit: 2
+      completions: 1
+      parallelism: 1
+      template:
+        metadata:
+          labels:
+            app: node-cleanup
+        spec:
+          nodeSelector:
+            kubernetes.io/hostname: rmaster-01
+          serviceAccountName: node-cleanup
+          hostPID: true
+          restartPolicy: OnFailure
+          terminationGracePeriodSeconds: 30
+          tolerations:
+          - operator: Exists
+          containers:
+          - name: cleanup
+            image: ubuntu:22.04
+            imagePullPolicy: IfNotPresent
+            command: ["/bin/bash", "/scripts/cleanup.sh"]
+            securityContext:
+              privileged: true
+            resources:
+              requests:
+                cpu: 10m
+                memory: 32Mi
+              limits:
+                cpu: 200m
+                memory: 128Mi
+            volumeMounts:
+            - name: host-root
+              mountPath: /host
+            - name: script
+              mountPath: /scripts
+          volumes:
+          - name: host-root
+            hostPath:
+              path: /
+              type: Directory
+          - name: script
+            configMap:
+              name: cleanup-script
+              defaultMode: 493
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: node-disk-cleanup-rmaster-02
+  namespace: node-maintenance
+spec:
+  schedule: "0 3 * * 0"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 2
+  failedJobsHistoryLimit: 2
+  jobTemplate:
+    spec:
+      backoffLimit: 2
+      completions: 1
+      parallelism: 1
+      template:
+        metadata:
+          labels:
+            app: node-cleanup
+        spec:
+          nodeSelector:
+            kubernetes.io/hostname: rmaster-02
+          serviceAccountName: node-cleanup
+          hostPID: true
+          restartPolicy: OnFailure
+          terminationGracePeriodSeconds: 30
+          tolerations:
+          - operator: Exists
+          containers:
+          - name: cleanup
+            image: ubuntu:22.04
+            imagePullPolicy: IfNotPresent
+            command: ["/bin/bash", "/scripts/cleanup.sh"]
+            securityContext:
+              privileged: true
+            resources:
+              requests:
+                cpu: 10m
+                memory: 32Mi
+              limits:
+                cpu: 200m
+                memory: 128Mi
+            volumeMounts:
+            - name: host-root
+              mountPath: /host
+            - name: script
+              mountPath: /scripts
+          volumes:
+          - name: host-root
+            hostPath:
+              path: /
+              type: Directory
+          - name: script
+            configMap:
+              name: cleanup-script
+              defaultMode: 493
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: node-disk-cleanup-rworker-01
+  namespace: node-maintenance
+spec:
+  schedule: "0 3 * * 0"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 2
+  failedJobsHistoryLimit: 2
+  jobTemplate:
+    spec:
+      backoffLimit: 2
+      completions: 1
+      parallelism: 1
+      template:
+        metadata:
+          labels:
+            app: node-cleanup
+        spec:
+          nodeSelector:
+            kubernetes.io/hostname: rworker-01
+          serviceAccountName: node-cleanup
+          hostPID: true
+          restartPolicy: OnFailure
+          terminationGracePeriodSeconds: 30
+          tolerations:
+          - operator: Exists
+          containers:
+          - name: cleanup
+            image: ubuntu:22.04
+            imagePullPolicy: IfNotPresent
+            command: ["/bin/bash", "/scripts/cleanup.sh"]
+            securityContext:
+              privileged: true
+            resources:
+              requests:
+                cpu: 10m
+                memory: 32Mi
+              limits:
+                cpu: 200m
+                memory: 128Mi
+            volumeMounts:
+            - name: host-root
+              mountPath: /host
+            - name: script
+              mountPath: /scripts
+          volumes:
+          - name: host-root
+            hostPath:
+              path: /
+              type: Directory
+          - name: script
+            configMap:
+              name: cleanup-script
+              defaultMode: 493
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: node-disk-cleanup-rworker-02
+  namespace: node-maintenance
+spec:
+  schedule: "0 3 * * 0"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 2
+  failedJobsHistoryLimit: 2
+  jobTemplate:
+    spec:
+      backoffLimit: 2
+      completions: 1
+      parallelism: 1
+      template:
+        metadata:
+          labels:
+            app: node-cleanup
+        spec:
+          nodeSelector:
+            kubernetes.io/hostname: rworker-02
+          serviceAccountName: node-cleanup
+          hostPID: true
+          restartPolicy: OnFailure
+          terminationGracePeriodSeconds: 30
+          tolerations:
+          - operator: Exists
+          containers:
+          - name: cleanup
+            image: ubuntu:22.04
+            imagePullPolicy: IfNotPresent
+            command: ["/bin/bash", "/scripts/cleanup.sh"]
+            securityContext:
+              privileged: true
+            resources:
+              requests:
+                cpu: 10m
+                memory: 32Mi
+              limits:
+                cpu: 200m
+                memory: 128Mi
+            volumeMounts:
+            - name: host-root
+              mountPath: /host
+            - name: script
+              mountPath: /scripts
+          volumes:
+          - name: host-root
+            hostPath:
+              path: /
+              type: Directory
+          - name: script
+            configMap:
+              name: cleanup-script
+              defaultMode: 493
